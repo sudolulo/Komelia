@@ -128,10 +128,9 @@ class ReaderState(
             val currentSeries = seriesApi.getOneSeries(newBook.seriesId)
             series.value = currentSeries
             readerType.value = when (currentSeries.metadata.readingDirection) {
-                KomgaReadingDirection.LEFT_TO_RIGHT -> ReaderType.PAGED
-                KomgaReadingDirection.RIGHT_TO_LEFT -> ReaderType.PAGED
                 KomgaReadingDirection.WEBTOON -> ReaderType.CONTINUOUS
-                KomgaReadingDirection.VERTICAL, null -> readerSettingsRepository.getReaderType().first()
+                // Paged and panels both honor the series' left-to-right or right-to-left direction, so keep the user's choice.
+                else -> readerSettingsRepository.getReaderType().first()
             }
 
             state.value = LoadState.Success(Unit)
