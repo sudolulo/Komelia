@@ -81,6 +81,13 @@ abstract class TilingReaderImage(
     @Volatile
     protected var lastUsedScaleFactor: Double? = null
 
+    // Whole page at fit scale, drawn under zoomed tiles so regions not yet tiled show the page instead of black.
+    @Volatile
+    private var fitBase: ReaderImageTile? = null
+
+    @Volatile
+    private var fitBaseStale = false
+
     data class UpdateRequest(
         val visibleDisplaySize: IntRect,
         val zoomFactor: Float,
@@ -166,6 +173,7 @@ abstract class TilingReaderImage(
     protected suspend fun reloadLastRequest() {
         lastUpdateRequest?.let { lastRequest ->
             lastUsedScaleFactor = null
+            fitBaseStale = true
             jobFlow.emit(lastRequest)
         }
     }
@@ -306,7 +314,7 @@ abstract class TilingReaderImage(
                 dstWidth,
                 dstHeight,
             )
-            val previousTiles = frameData.value?.frames?.flatMap { it.tiles } ?: emptyList()
+            val previousTiles = frameData.value?.frames?.flatMap { it.tiles }?.filter { it !== fitBase } ?: emptyList()
             val frames = resizedImage.frames.mapIndexed { i, renderImage ->
                 ImageFrame(
                     tiles = listOf(
@@ -355,10 +363,12 @@ abstract class TilingReaderImage(
             bottom = displayRegion.bottom * 1.5f
         )
 
-        val oldTiles = frameData.value?.frames?.first()?.tiles ?: emptyList()
+        val previousBase = fitBase
+        val base = obtainFitBase(image, displayScaleFactor)
+        val oldTiles = frameData.value?.frames?.first()?.tiles?.filter { it !== previousBase } ?: emptyList()
         val newTiles = mutableListOf<ReaderImageTile>()
         val unusedTiles = mutableListOf<ReaderImageTile>()
-        var addedNewTiles = false
+        var addedNewTiles = base !== previousBase
 
         var yTaken = 0
         while (yTaken != image.height) {
@@ -419,11 +429,12 @@ abstract class TilingReaderImage(
 
         if (addedNewTiles) {
             frameData.value = FrameData(
-                frames = listOf(ImageFrame(newTiles, 0)),
+                frames = listOf(ImageFrame(listOf(base) + newTiles, 0)),
                 displaySize = displayArea,
                 scaleFactor = scaleFactor
             )
             closeTileBitmaps(unusedTiles)
+            if (previousBase != null && previousBase !== base) closeTileBitmaps(listOf(previousBase))
 
             val end = timeSource.markNow()
             logger.info { "page ${pageId.pageNumber} completed tiled resize in ${end - start};  ${newTiles.size} tiles" }
@@ -432,11 +443,44 @@ abstract class TilingReaderImage(
 
     }
 
+    private suspend fun obtainFitBase(image: KomeliaImage, displayScaleFactor: Double): ReaderImageTile {
+        val region = Rect(
+            0f,
+            0f,
+            round(image.width * displayScaleFactor).toFloat(),
+            round(image.pageHeight * displayScaleFactor).toFloat()
+        )
+        fitBase?.let { if (!fitBaseStale && it.displayRegion == region) return it }
+        fitBaseStale = false
+
+        // A full resize at zoom 1 already produced exactly this bitmap; adopt it instead of resizing again.
+        val current = frameData.value
+        val currentTile = current?.frames?.singleOrNull()?.tiles?.singleOrNull()
+        val base = if (currentTile != null && currentTile !== fitBase && current.scaleFactor == displayScaleFactor &&
+            currentTile.displayRegion == region && currentTile.renderImage != null
+        ) {
+            currentTile
+        } else {
+            val resized = resizeImage(image, region.width.roundToInt(), region.height.roundToInt())
+            ReaderImageTile(
+                size = IntSize(resized.width, resized.height),
+                displayRegion = region,
+                isVisible = true,
+                renderImage = resized.frames.first()
+            )
+        }
+        fitBase = base
+        return base
+    }
+
     override fun close() {
         originalImage?.close()
+        val base = fitBase
         frameData.value?.frames
             ?.flatMap { it.tiles }
+            ?.filter { it !== base }
             ?.let { closeTileBitmaps(it) }
+        base?.let { closeTileBitmaps(listOf(it)) }
         image.value?.close()
         imageSource.close()
         processingScope.cancel()
